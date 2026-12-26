@@ -3,6 +3,12 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cp, lstat, mkdir, readdir, readFile, readlink, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// The sync engine ships inside this skill, so the guard works in any project.
+// A project-level scripts/sync-skills.mjs still takes precedence when present.
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const BUNDLED_RUNNER = path.join(SCRIPT_DIR, 'sync-skills.mjs');
 
 const TARGETS = {
   agents: '.agents/skills',
@@ -24,7 +30,7 @@ const SYNC_RUNNERS = [
 ];
 
 function printHelp() {
-  console.log(`Usage: node .github/skills/skills-sync-guard/scripts/safe-sync-skills.mjs [options]
+  console.log(`Usage: node .agents/skills/skills-sync-guard/scripts/safe-sync-skills.mjs [options]
 
 Safely synchronize:
   - .agents/skills
@@ -44,10 +50,10 @@ Options:
   -h, --help                         Show this help
 
 Examples:
-  node .github/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --verbose
-  node .github/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply
-  node .github/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply --strategy base --base github
-  node .github/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply --strategy latest
+  node .agents/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --verbose
+  node .agents/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply
+  node .agents/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply --strategy base --base github
+  node .agents/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply --strategy latest
 `);
 }
 
@@ -419,14 +425,22 @@ async function resolveSyncRunner(repoRoot) {
     }
   }
 
+  if (await pathExists(BUNDLED_RUNNER)) {
+    return {
+      ...SYNC_RUNNERS[0],
+      scriptRelPath: path.relative(repoRoot, BUNDLED_RUNNER),
+      scriptAbsPath: BUNDLED_RUNNER,
+    };
+  }
+
   throw new Error(
-    `No sync script found. Expected one of: ${SYNC_RUNNERS.map((runner) => runner.scriptRelPath).join(', ')}`
+    `No sync script found. Expected the bundled ${BUNDLED_RUNNER} or one of: ${SYNC_RUNNERS.map((runner) => runner.scriptRelPath).join(', ')}`
   );
 }
 
 function buildSyncInvocation(opts, plan, runner) {
   if (runner.kind === 'advanced') {
-    const args = [runner.scriptRelPath, '--strategy', plan.strategy, '--base', plan.baseName];
+    const args = [runner.scriptAbsPath, '--strategy', plan.strategy, '--base', plan.baseName];
     if (!opts.apply) args.push('--dry-run');
     if (!opts.backup) args.push('--no-backup');
     if (opts.backupDir) args.push('--backup-dir', opts.backupDir);
@@ -448,7 +462,7 @@ function buildSyncInvocation(opts, plan, runner) {
   }
 
   return {
-    args: [runner.scriptRelPath],
+    args: [runner.scriptAbsPath],
     supportsOverlayRetry: runner.supportsOverlayRetry,
   };
 }

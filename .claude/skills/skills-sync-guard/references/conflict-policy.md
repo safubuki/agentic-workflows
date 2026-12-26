@@ -25,13 +25,13 @@
 1. 監査（dry-run）
 
 ```powershell
-node .github/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --verbose
+node .agents/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --verbose
 ```
 
 2. 自動戦略で適用（推奨）
 
 ```powershell
-node .github/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply --verbose
+node .agents/skills/skills-sync-guard/scripts/safe-sync-skills.mjs --apply --verbose
 ```
 
 3. 同期後確認

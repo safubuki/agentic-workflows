@@ -1,90 +1,82 @@
 ---
 name: skill-update
-description: ワークスペース内の複数プロジェクトから .agents/skills（Codex）・.claude/skills（Claude Code）・.github/skills（GitHub Copilot）・旧 .agent/skills を収集し、turtle-skills-neo へ新規追加・差分更新・同名スキルの新旧判定とマージを行うスキル。正本は .agents/skills、ミラーは .claude/skills と .github/skills。「スキルアップデート」「スキル更新」「skills update」「turtle-skills-neo 更新」「ワークスペースのスキルを集約」「.agents/skills を収集」「.claude/skills を収集」「.github/skills を収集」などで発火。
+description: ワークスペース（既定は turtle-skills-neo の親フォルダ）内の各プロジェクトの .agents/skills・.claude/skills・.github/skills・.grok/skills・旧 .agent/skills を収集し、turtle-skills-neo の skills/ へ新規追加・差分更新する。ライブラリ側のほうが新しいスキルは上書きせず、廃止済みスキル（sets/retired.txt）は取り込まない。「スキルアップデート」「スキル更新」「skills update」「turtle-skills-neo 更新」「ワークスペースのスキルを集約」などで発火。
 ---
 
 # Skill Update
 
 ## スキル読み込み通知
 
-このスキルが読み込まれたら、必ず以下の通知をユーザーに表示してください：
+読み込んだら 1 行だけ通知する：
 
-> **Skill Update スキルを読み込みました**  
-> ワークスペース内の Agent Skills を収集し、turtle-skills-neo に安全に集約・更新します。
-
-## When to Use
-
-- ユーザーが「スキルアップデート」「スキル更新」と依頼したとき
-- 複数プロジェクト配下の `.agents/skills` / `.claude/skills` / `.github/skills`（および旧 `.agent/skills`）を棚卸ししたいとき
-- `turtle-skills-neo` に未収録のスキルを追加したいとき
-- 同名スキルの差分を確認し、新しそうな内容だけを反映したいとき
-- 既存の `turtle-skills-neo/.agents/skills` / `.claude/skills` / `.github/skills` を同期したいとき
+> 🔄 **Skill Update を読み込みました** — ワークスペースのスキルを turtle-skills-neo に集約します。
 
 ## 概要
 
-このスキルは、ワークスペース直下または配下にあるプロジェクトの `.agents/skills` / `.claude/skills` / `.github/skills`（後方互換として旧 `.agent/skills` も）を収集し、`turtle-skills-neo` に集約する。更新はファイル単位で行い、ターゲットにしか存在しないスキルは削除しない。
+`c:\git_home` のようなワークスペース直下の各プロジェクトからスキルを集め、`turtle-skills-neo/skills/` に取り込む。ライブラリは 1 スキル 1 フォルダで、`.agents` / `.claude` / `.github` のミラーは持たない（プロジェクトへ配るときに `setup_script/install-skills.mjs` が作る）。実行ロジックは `scripts/update-turtle-skills.ps1`、選定ルールは [references/merge-policy.md](references/merge-policy.md)。
 
-実行ロジックは `scripts/update-turtle-skills.ps1` にまとめてある。マージ判断の詳細は [references/merge-policy.md](references/merge-policy.md) を読む。
+| 状況 | 動作 |
+|---|---|
+| ライブラリに無いスキル | 追加する |
+| ライブラリのほうが新しい（最終コミットが新しい、または未コミットの編集がある） | **触らない**（`KeptNewerTarget`） |
+| プロジェクト側のほうが新しい | ファイル単位で新しい版を取り込む |
+| ライブラリの `sets/retired.txt` に載っている | 取り込まない（`SkippedRetired`） |
+| ライブラリにしか無いスキル | 削除しない（`TargetOnlySkills`） |
 
 ## 手順
 
-### Step 1: 対象の確認
+### Step 1: ドライラン
 
-既定では、このスキルが置かれている `turtle-skills-neo` をターゲットとし、その親フォルダをワークスペースとして扱う。コマンドは `turtle-skills-neo` 直下で実行するか、スクリプトパスを絶対パスで指定する。
-
-明示する場合：
+スクリプトの場所から `turtle-skills-neo` を自動で見つけ、その親（例: `c:\git_home`）をワークスペースとして走査する。プロジェクト数によっては数分かかる。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .agents/skills/skill-update/scripts/update-turtle-skills.ps1 -WorkspaceRoot C:\git_home -TargetRoot C:\git_home\turtle-skills-neo
+# turtle-skills-neo 直下で
+powershell -ExecutionPolicy Bypass -File skills/skill-update/scripts/update-turtle-skills.ps1
 ```
 
-### Step 2: ドライラン
+別の場所を指定する場合は `-WorkspaceRoot C:\git_home -TargetRoot C:\git_home\turtle-skills-neo`。`-Json` で結果を JSON にできる。
 
-まず `-Apply` なしで実行し、追加・更新・競合数を確認する。
+`Added`（新規）、`Updated`（更新）、`KeptNewerTarget`、`SkippedRetired` をユーザーへ報告する。新規スキルがあれば、名前と収集元のプロジェクトを示し、取り込むかどうかを確認する。
+
+### Step 2: 適用
+
+ユーザーが求めた場合だけ、ドライラン後に `-Apply` を付けて実行する。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .agents/skills/skill-update/scripts/update-turtle-skills.ps1
+powershell -ExecutionPolicy Bypass -File skills/skill-update/scripts/update-turtle-skills.ps1 -Apply
 ```
 
-ドライランではファイルを書き換えない。結果に `ConflictingFiles` が出た場合は、必要に応じて `.skills-aggregation-manifest.json` と `.skill-variants/` を確認する。
-
-### Step 3: 更新の適用
-
-ユーザーが更新を求めている場合は、ドライラン後に `-Apply` で適用する。
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .agents/skills/skill-update/scripts/update-turtle-skills.ps1 -Apply
-```
-
-適用時の動作：
-
-- `.agents/skills` を正本として追加・更新する
-- `.claude/skills` と `.github/skills` に `.agents/skills` の内容をミラーする
-- 同名スキルの同一相対パスに複数内容がある場合は、選定した版を正本に置く
+- `skills/` に追加・更新する
 - 非採用の差分版は `.skill-variants/{skill}/{hash}/...` に保存する
-- `.skills-aggregation-manifest.json` に採用元、非採用版、ターゲットのみのスキルを記録する
+- `.skills-aggregation-manifest.json` に採用元と差分版を記録する
 
-### Step 4: 検証
-
-更新後に以下を確認する。
+### Step 3: 検証
 
 ```powershell
-Get-ChildItem .agents/skills -Directory | Measure-Object
-Get-ChildItem .claude/skills -Directory | Measure-Object
-Get-ChildItem .github/skills -Directory | Measure-Object
-powershell -ExecutionPolicy Bypass -File .agents/skills/skill-update/scripts/update-turtle-skills.ps1
+git status --short skills
+powershell -ExecutionPolicy Bypass -File skills/skill-update/scripts/update-turtle-skills.ps1
 ```
 
-最後のドライランで不要な更新が大量に残る場合は、manifest の `chosenSource` と `.skill-variants` を確認する。
+2 回目のドライランで `Added` / `Updated` が 0 に近ければ完了。共通セットに入れるべき新しいスキルがあれば `sets/common.txt` に追記する。
+
+新しいスキルを取り込んだら、`sets/catalog.json` に説明（カテゴリ・ひとこと説明・頼み方の例・専用のプロジェクト）を足して一覧ページを作り直す。説明が無いスキルは警告が出る。
+
+```powershell
+node setup_script/build-index.mjs          # index.html を作り直す
+node setup_script/build-index.mjs --check  # 説明の不足・frontmatter の破損・ページの古さを確認
+```
+
+## スキルを廃止するとき
+
+`skills/<名前>` を削除し、`sets/retired.txt` に名前を追記する。追記しないと、古いプロジェクトに残っているコピーから次回の更新で復活する。`sets/catalog.json` からも消し、`node setup_script/build-index.mjs` を実行する。
 
 ## 注意
 
-- ターゲット配下のスキルは収集元から除外する。自己取り込みで差分が膨らむのを防ぐため。
-- ターゲットにしかないスキルは削除しない。例えば `skill-update` 自身はそのまま残る。
-- 破壊的なリセットや削除は行わない。
-- 新旧判定は絶対ではない。Git の最終コミット日時、ファイル更新日時、ファイルサイズ、同一内容の出現数を組み合わせて判断する。
+- `turtle-skills-neo` 自身は収集元から除外する
+- プロジェクト固有の overview（例: `turtle-video-overview`）はプロジェクト側が正本。ライブラリで編集した内容は、プロジェクト側にも同じ変更を入れないと、次にプロジェクト側が更新されたときに上書きされる
+- 破壊的なリセットや削除は行わない
 
 ## 参照ドキュメント
 
-- [references/merge-policy.md](references/merge-policy.md) — 同名スキルと競合ファイルの選定・保存方針
-- [scripts/update-turtle-skills.ps1](scripts/update-turtle-skills.ps1) — 収集・差分更新・ミラー処理の実行スクリプト
+- [references/merge-policy.md](references/merge-policy.md) — 収集範囲、新旧判定、競合ファイルの保存方針
+- [scripts/update-turtle-skills.ps1](scripts/update-turtle-skills.ps1) — 収集・差分更新の実行スクリプト

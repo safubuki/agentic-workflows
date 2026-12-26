@@ -3,7 +3,6 @@ param(
   [string]$WorkspaceRoot,
   [string]$TargetRoot,
   [switch]$Apply,
-  [switch]$NoMirror,
   [switch]$NoVariants,
   [switch]$Json
 )
@@ -31,11 +30,22 @@ function Ensure-Parent([string]$FilePath) {
   }
 }
 
+$script:Latin1 = [System.Text.Encoding]::GetEncoding(28591)
+$script:Sha256 = [System.Security.Cryptography.SHA256]::Create()
+
+function Get-ContentHash([string]$FilePath) {
+  # Same text with CRLF or LF line endings must count as the same file: Git checkouts and
+  # install-skills copies differ only in line endings, and that is not a newer version.
+  $text = $script:Latin1.GetString([System.IO.File]::ReadAllBytes($FilePath)).Replace("`r`n", "`n")
+  $digest = $script:Sha256.ComputeHash($script:Latin1.GetBytes($text))
+  return ([System.BitConverter]::ToString($digest)).Replace('-', '')
+}
+
 function Get-HashOrNull([string]$FilePath) {
   if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
     return $null
   }
-  return (Get-FileHash -Algorithm SHA256 -LiteralPath $FilePath).Hash
+  return Get-ContentHash $FilePath
 }
 
 function Get-GitTop([string]$PathValue) {
@@ -74,32 +84,50 @@ function Get-GitDate([string]$ProjectRoot, [string]$FilePath) {
 }
 
 function Find-SkillsRoots([string]$WorkspaceValue, [string]$TargetValue) {
-  $skipNames = @('.git', 'node_modules', 'dist', 'build', '.next', 'coverage', '.venv', 'venv', '__pycache__')
+  # Folders that never hold the user's own skills: build output, caches, virtualenvs (Python packages such as
+  # fastapi/typer ship their own .agents/skills), work/temp copies, backups, and tutorial samples.
+  $skipNames = @('.git', 'node_modules', 'dist', 'build', '.next', 'coverage', '__pycache__', 'site-packages',
+    '.work', '.tmp', 'tmp', '.codex-runtime', '.skills-backups', '.skill-variants', 'samples')
+  $skipPatterns = @('.venv*', 'venv*', '.tox')
+  # <workspace>/<project>/.agents/skills is depth 3; allow one grouping folder (<workspace>/<group>/<project>/...) = 4.
+  $maxSkillsDepth = 4
   $queue = New-Object System.Collections.Queue
   foreach ($dir in Get-ChildItem -Path $WorkspaceValue -Directory -Force -ErrorAction SilentlyContinue) {
-    $queue.Enqueue($dir)
+    $queue.Enqueue([pscustomobject]@{ Dir = $dir; Depth = 1 })
   }
 
   $roots = @()
   while ($queue.Count -gt 0) {
-    $dir = $queue.Dequeue()
+    $item = $queue.Dequeue()
+    $dir = $item.Dir
+    $depth = $item.Depth
     if (Is-UnderPath $dir.FullName $TargetValue) {
       continue
     }
     if ($skipNames -contains $dir.Name) {
       continue
     }
+    $skipByPattern = $false
+    foreach ($pattern in $skipPatterns) {
+      if ($dir.Name -like $pattern) { $skipByPattern = $true; break }
+    }
+    if ($skipByPattern) {
+      continue
+    }
 
     $parent = Split-Path -Parent $dir.FullName
     $parentName = if ($parent) { Split-Path -Leaf $parent } else { '' }
-    $skillParentNames = @('.agents', '.agent', '.claude', '.github')
+    $skillParentNames = @('.agents', '.agent', '.claude', '.github', '.grok')
     if ($dir.Name -eq 'skills' -and ($skillParentNames -contains $parentName)) {
       $roots += $dir
       continue
     }
 
+    if ($depth -ge $maxSkillsDepth) {
+      continue
+    }
     foreach ($child in Get-ChildItem -Path $dir.FullName -Directory -Force -ErrorAction SilentlyContinue) {
-      $queue.Enqueue($child)
+      $queue.Enqueue([pscustomobject]@{ Dir = $child; Depth = $depth + 1 })
     }
   }
   return $roots | Sort-Object FullName
@@ -108,11 +136,13 @@ function Find-SkillsRoots([string]$WorkspaceValue, [string]$TargetValue) {
 function Get-VariantRank($Candidate, [int]$Count) {
   $extension = [System.IO.Path]::GetExtension($Candidate.Path).ToLowerInvariant()
   $rel = $Candidate.Rel.Replace('\', '/')
-  $isScript = @('.mjs', '.js', '.cjs', '.ts', '.tsx', '.ps1', '.py', '.sh') -contains $extension
+  # Accumulated references (overview records) only grow, so the longest copy holds the most knowledge.
+  # Scripts are ranked by date like any other file: "longest wins" let an older script with a
+  # longer path in its help text replace a newer library version.
   $isAccumulatedReference = $Candidate.Skill -like '*overview' -or
-    $rel -match '^references/(implementation-patterns|project-details)\.md$'
+    $rel -match '^references/(implementation-patterns|project-details|current-issues-qa)\.md$'
 
-  if ($isScript -or $isAccumulatedReference) {
+  if ($isAccumulatedReference) {
     return [pscustomobject]@{
       A = [int64]$Candidate.Length
       B = $Candidate.GitDate.UtcTicks
@@ -145,16 +175,93 @@ function Is-RankBetter($Left, $Right) {
   return $Left.D -gt $Right.D
 }
 
+function Test-LibraryRoot([string]$PathValue) {
+  # The library root holds skills/ and sets/common.txt.
+  return (Test-Path -LiteralPath (Join-Path $PathValue 'skills') -PathType Container) -and
+    (Test-Path -LiteralPath (Join-Path $PathValue 'sets\common.txt') -PathType Leaf)
+}
+
+function Find-AggregationTarget([string]$StartPath) {
+  # Locate the turtle-skills-neo library root from wherever this skill is
+  # installed: inside the library (skills/skill-update), or copied into another
+  # project (or a user-level folder) whose ancestor also contains turtle-skills-neo.
+  $current = [System.IO.Path]::GetFullPath($StartPath)
+  while ($current) {
+    if (Test-LibraryRoot $current) {
+      return $current
+    }
+    $sibling = Join-Path $current 'turtle-skills-neo'
+    if (Test-LibraryRoot $sibling) {
+      return $sibling
+    }
+    $nested = Join-Path (Join-Path $current 'git_home') 'turtle-skills-neo'
+    if (Test-LibraryRoot $nested) {
+      return $nested
+    }
+    $parent = Split-Path -Parent $current
+    if (-not $parent -or $parent -eq $current) {
+      break
+    }
+    $current = $parent
+  }
+  return $null
+}
+
+function Get-TargetSkillDate([string]$RepoRootValue, [string]$SkillDir) {
+  # Newest commit touching the skill in the aggregation repo. Uncommitted edits
+  # count as "now" so work in progress is never overwritten by older copies.
+  if (-not (Test-Path -LiteralPath $SkillDir -PathType Container)) {
+    return $null
+  }
+  try {
+    $dirty = git -C $RepoRootValue status --porcelain -- $SkillDir 2>$null
+    if ($LASTEXITCODE -eq 0 -and $dirty) {
+      return [DateTimeOffset]::Now
+    }
+    $date = git -C $RepoRootValue log -1 --format=%cI -- $SkillDir 2>$null
+    if ($LASTEXITCODE -eq 0 -and $date) {
+      return [DateTimeOffset]::Parse($date.Trim())
+    }
+  } catch {}
+  return [DateTimeOffset]::MinValue
+}
+
+function Get-CandidateDate($Candidate) {
+  if ($Candidate.GitDate -ne [DateTimeOffset]::MinValue) {
+    return $Candidate.GitDate
+  }
+  return [DateTimeOffset]$Candidate.MTime
+}
+
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-$defaultTarget = [System.IO.Path]::GetFullPath((Join-Path $scriptRoot '..\..\..\..'))
 if (-not $TargetRoot) {
-  $TargetRoot = $defaultTarget
+  $TargetRoot = Find-AggregationTarget $scriptRoot
+  if (-not $TargetRoot) {
+    throw "The turtle-skills-neo library was not found. Pass -TargetRoot <path to turtle-skills-neo>."
+  }
 }
 $TargetRoot = Resolve-FullPath $TargetRoot
+if (-not (Test-LibraryRoot $TargetRoot)) {
+  throw "Not a skill library (needs skills\ and sets\common.txt): $TargetRoot"
+}
+# The whole library repo is excluded from scanning so it never imports itself.
+$RepoRoot = $TargetRoot
 if (-not $WorkspaceRoot) {
-  $WorkspaceRoot = Split-Path -Parent $TargetRoot
+  $WorkspaceRoot = Split-Path -Parent $RepoRoot
 }
 $WorkspaceRoot = Resolve-FullPath $WorkspaceRoot
+
+# Skills deliberately removed from the library. They still exist in older
+# projects, so without this list every update would bring them back.
+$retiredPath = Join-Path $TargetRoot 'sets\retired.txt'
+$retiredSkills = @()
+if (Test-Path -LiteralPath $retiredPath -PathType Leaf) {
+  $retiredSkills = @(
+    Get-Content -LiteralPath $retiredPath -Encoding UTF8 |
+      ForEach-Object { ($_ -replace '#.*$', '').Trim() } |
+      Where-Object { $_ }
+  )
+}
 
 if (-not (Test-Path -LiteralPath $WorkspaceRoot -PathType Container)) {
   throw "WorkspaceRoot does not exist: $WorkspaceRoot"
@@ -163,17 +270,14 @@ if ($Apply -and -not (Test-Path -LiteralPath $TargetRoot -PathType Container)) {
   New-Item -ItemType Directory -Force -Path $TargetRoot | Out-Null
 }
 
-# Canonical output: .agents/skills (read by OpenAI Codex; also picked up by GitHub Copilot)
-# Mirrors: .claude/skills (Claude Code) and .github/skills (GitHub Copilot)
-$targetAgents = Join-Path $TargetRoot '.agents\skills'
-$targetMirrors = [ordered]@{
-  '.claude/skills' = Join-Path $TargetRoot '.claude\skills'
-  '.github/skills' = Join-Path $TargetRoot '.github\skills'
-}
+# The library keeps one copy of each skill under skills/. Agent-specific folders
+# (.agents/.claude/.github) are created only in projects by setup_script/install-skills.mjs.
+$targetAgents = Join-Path $TargetRoot 'skills'
 $variantsRoot = Join-Path $TargetRoot '.skill-variants'
 
-$sourceRoots = @(Find-SkillsRoots $WorkspaceRoot $TargetRoot)
+$sourceRoots = @(Find-SkillsRoots $WorkspaceRoot $RepoRoot)
 $candidates = @()
+$retiredSeen = @{}
 
 foreach ($root in $sourceRoots) {
   $projectRoot = Get-ProjectRoot $root.FullName $WorkspaceRoot
@@ -181,12 +285,19 @@ foreach ($root in $sourceRoots) {
   $kind = Split-Path -Leaf (Split-Path -Parent $root.FullName)
 
   foreach ($skill in Get-ChildItem -Path $root.FullName -Directory -Force -ErrorAction SilentlyContinue) {
+    if ($retiredSkills -contains $skill.Name) {
+      $retiredSeen[$skill.Name] = $true
+      continue
+    }
     foreach ($file in Get-ChildItem -Path $skill.FullName -File -Recurse -Force -ErrorAction SilentlyContinue) {
+      if ($file.FullName -match '[\\/]__pycache__[\\/]') {
+        continue
+      }
       $rel = $file.FullName.Substring($skill.FullName.Length + 1)
       $candidates += [pscustomobject]@{
         Skill = $skill.Name
         Rel = $rel
-        Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
+        Hash = (Get-ContentHash $file.FullName)
         Path = $file.FullName
         Length = $file.Length
         MTime = $file.LastWriteTime
@@ -212,9 +323,11 @@ $summary = [ordered]@{
   Updated = 0
   Unchanged = 0
   VariantFiles = 0
-  Mirrored = 0
+  KeptNewerTarget = @()
+  SkippedRetired = @()
   TargetOnlySkills = @()
 }
+$summary.SkippedRetired = @($retiredSeen.Keys | Sort-Object)
 
 if (@($candidates).Count -eq 0) {
   if ($Json) {
@@ -231,11 +344,6 @@ $summary.SourceSkillNames = $skillNames.Count
 
 if ($Apply) {
   New-Item -ItemType Directory -Force -Path $targetAgents | Out-Null
-  if (-not $NoMirror) {
-    foreach ($mirror in $targetMirrors.Values) {
-      New-Item -ItemType Directory -Force -Path $mirror | Out-Null
-    }
-  }
   if (-not $NoVariants) {
     New-Item -ItemType Directory -Force -Path $variantsRoot | Out-Null
   }
@@ -245,8 +353,7 @@ $manifest = [ordered]@{
   generatedAt = (Get-Date).ToString('o')
   workspace = $WorkspaceRoot
   target = $TargetRoot
-  canonicalSkills = '.agents/skills'
-  mirrorSkills = if ($NoMirror) { $null } else { @($targetMirrors.Keys) }
+  canonicalSkills = 'skills'
   sourceRoots = @($sourceRoots | ForEach-Object { $_.FullName })
   sourceSkillCount = $skillNames.Count
   targetOnlySkills = @()
@@ -259,7 +366,35 @@ foreach ($skillName in $skillNames) {
   $skillEntry = [ordered]@{
     name = $skillName
     sourceCount = @(($skillFiles | Group-Object Source)).Count
+    keptTarget = $false
     files = @()
+  }
+
+  # Skill-level freshness gate: when the library copy is at least as new as
+  # every project copy (it was edited, merged or slimmed down here), leave it
+  # alone instead of re-adding old files or overwriting it with older text.
+  $targetDate = Get-TargetSkillDate $RepoRoot (Join-Path $targetAgents $skillName)
+  if ($null -ne $targetDate) {
+    $sourceDate = [DateTimeOffset]::MinValue
+    $targetSkillDir = Join-Path $targetAgents $skillName
+    foreach ($candidate in $skillFiles) {
+      # A project copy that equals the library file (for example one written by install-skills)
+      # is not a newer version, even if it is uncommitted and has a fresh timestamp.
+      $libraryHash = Get-HashOrNull (Join-Path $targetSkillDir $candidate.Rel)
+      if ($libraryHash -and $libraryHash -eq $candidate.Hash) {
+        continue
+      }
+      $candidateDate = Get-CandidateDate $candidate
+      if ($candidateDate -gt $sourceDate) {
+        $sourceDate = $candidateDate
+      }
+    }
+    if ($targetDate -ge $sourceDate) {
+      $summary.KeptNewerTarget += $skillName
+      $skillEntry.keptTarget = $true
+      $manifest.skills += $skillEntry
+      continue
+    }
   }
 
   foreach ($rel in @($skillFiles | Select-Object -ExpandProperty Rel -Unique | Sort-Object)) {
@@ -349,22 +484,6 @@ if (Test-Path -LiteralPath $targetAgents -PathType Container) {
   $targetSkillNames = @(Get-ChildItem -Path $targetAgents -Directory -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
   $summary.TargetOnlySkills = @($targetSkillNames | Where-Object { $skillNames -notcontains $_ } | Sort-Object)
   $manifest.targetOnlySkills = $summary.TargetOnlySkills
-}
-
-if ($Apply -and -not $NoMirror) {
-  foreach ($file in Get-ChildItem -Path $targetAgents -File -Recurse -Force -ErrorAction SilentlyContinue) {
-    $rel = $file.FullName.Substring($targetAgents.Length + 1)
-    $agentHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
-    foreach ($mirror in $targetMirrors.Values) {
-      $mirrorFile = Join-Path $mirror $rel
-      $mirrorHash = Get-HashOrNull $mirrorFile
-      if ($mirrorHash -ne $agentHash) {
-        Ensure-Parent $mirrorFile
-        Copy-Item -LiteralPath $file.FullName -Destination $mirrorFile -Force
-        $summary.Mirrored += 1
-      }
-    }
-  }
 }
 
 if ($Apply) {
