@@ -1,6 +1,6 @@
 {
-  "library": "C:/git_home/turtle-skills-neo",
-  "updatedAt": "2026-12-26T07:32:42.912Z",
+  "library": "C:\\git_home\\turtle-skills-neo",
+  "updatedAt": "2026-12-28T08:27:30.598Z",
   "skills": {
     "agentic-workflows-generator": {
       "hash": "4123db5de31939d9822a64e431028fb3ebb420ba569d3b6e428ae23947eb6d9b"
@@ -16,9 +16,6 @@
     },
     "release-version-manager": {
       "hash": "6c30fe4a127973a79e86233f277ef0f70f79ecf91601353ae9ce06576776f3b7"
-    },
-    "skill-update": {
-      "hash": "a3c6387cd0ab970e3f0dadaac714f47d6983b238e357775c2b8cd1f2b6fceac6"
     },
     "skills-sync-guard": {
       "hash": "e9c723668c3787bb6a1151846651edc1982a42b9a94657c2a7e2a45cd55490f9"
